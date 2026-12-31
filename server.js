@@ -636,6 +636,16 @@ function censorText(text) {
   return { text: out, censored: hit };
 }
 
+// 只有明确的公共房间或有效的私聊目标才允许发送；无效目标不得退回公共房间。
+function resolvePeer(userId, value) {
+  if (value == null || value === '' || value === 0 || value === '0') return 0;
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id <= 0 || id === userId) return null;
+  const target = db.prepare('SELECT id, disabled FROM users WHERE id = ?').get(id);
+  return target && !target.disabled ? id : null;
+}
+
 function createMessage(userId, kind, body, fileId, replyTo, duration, peerId) {
   const now = Date.now();
   const dur = (duration && Number(duration) > 0) ? Math.min(Math.round(Number(duration)), 600) : null;
@@ -706,6 +716,18 @@ function authFromHeaders(headers) {
   const u = db.prepare('SELECT * FROM users WHERE id = ?').get(s.user_id);
   if (!u || u.disabled) return null;
   return u;
+}
+
+// HTTP 会话失效同时终止对应的实时连接；其他设备不受单设备退出影响。
+function closeRealtimeSession(socket) {
+  socket.emit('session:invalidated');
+  socket.disconnect(true);
+}
+function disconnectSessions(userId, predicate = () => true) {
+  for (const socket of Array.from(io.sockets.sockets.values())) {
+    if ((userId == null || socket.data.user.id === userId) &&
+        predicate(socket.data.sessionToken)) closeRealtimeSession(socket);
+  }
 }
 
 /* ==================== 登录封禁（账号级，梯度循环） ==================== */
@@ -1891,7 +1913,10 @@ app.post('/api/login', async (req, res) => {
 app.post('/api/logout', (req, res) => {
   const cookies = parseCookies(req.headers.cookie);
   const token = cookies[COOKIE_NAME];
-  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  if (token) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    disconnectSessions(null, t => t === token);
+  }
   res.setHeader('Set-Cookie', cookieString('', 0, isSecureReq(req)));
   res.json({ ok: true });
 });
@@ -1937,6 +1962,7 @@ app.post('/api/sessions/:token/revoke', requireAuth, (req, res) => {
     if (r.changes === 0) {
       return res.status(404).json({ error: '该会话不存在或已被移除' });
     }
+    disconnectSessions(req.user.id, t => t === token);
     logAccess({
       ip: req.clientIp || '', region: '', province: '', city: '', isp: '',
       allowed: true, reason: '远程踢下线了一台登录设备', path: '/api/sessions/revoke',
@@ -1954,6 +1980,7 @@ app.post('/api/sessions/revoke-others', requireAuth, (req, res) => {
     const cookies = parseCookies(req.headers.cookie);
     const current = cookies[COOKIE_NAME] || '';
     const r = db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user.id, current);
+    disconnectSessions(req.user.id, t => t !== current);
     logAccess({
       ip: req.clientIp || '', region: '', province: '', city: '', isp: '',
       allowed: true, reason: '退出了所有其他登录设备（共 ' + r.changes + ' 台）',
@@ -2299,7 +2326,7 @@ class EncryptedStorage {
 const upload = multer({
   storage: new EncryptedStorage(),
   // P1 修复：限制单文件大小，防止无上限上传拖垮磁盘/带宽（超限由 multer 抛 LIMIT_FILE_SIZE）
-  limits: { fileSize: UPLOAD_MAX_BYTES }
+  limits: { fileSize: UPLOAD_MAX_BYTES, files: 1, fields: 8, parts: 10, fieldSize: 32 * 1024 }
 });
 
 app.post('/api/upload', requireAuth, (req, res) => {
@@ -2312,40 +2339,57 @@ app.post('/api/upload', requireAuth, (req, res) => {
       if (err.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({ error: '文件不能超过 ' + UPLOAD_MAX_MB + 'MB', code: 'LIMIT_FILE_SIZE' });
       }
-      return res.status(500).json({ error: '上传失败：' + (err.message || '未知错误') });
+      if (err instanceof multer.MulterError) return res.status(400).json({ error: '上传参数不合法', code: err.code });
+      return res.status(500).json({ error: '上传失败' });
     }
     if (!req.file) {
       return res.status(400).json({ error: '没有收到文件' });
     }
-    const orig = fixFilename(req.file.originalname) || 'file';
-    const info = db.prepare(
-      'INSERT INTO files (user_id, orig_name, stored_name, size, mime, created_at, encrypted, iv, tag) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)'
-    ).run(
-      req.user.id, vault.encryptText(orig), req.file.storedName, req.file.size,
-      req.file.mimetype || 'application/octet-stream', Date.now(),
-      req.file.iv, req.file.tag
-    );
-    const caption = req.body && req.body.text ? String(req.body.text).trim().slice(0, MAX_TEXT) : null;
-    const replyTo = req.body && req.body.replyTo;
-    // 私聊文件：peer 与文本消息同一套规则
-    let peer = 0;
-    if (req.body && req.body.peer) {
-      const pv = Number(req.body.peer);
-      if (Number.isInteger(pv) && pv > 0) {
-        const pr = db.prepare('SELECT id, disabled FROM users WHERE id = ?').get(pv);
-        if (pr && !pr.disabled && pv !== req.user.id) peer = pv;
+    const discard = () => {
+      try { fs.unlinkSync(path.join(UPLOAD_DIR, path.basename(req.file.storedName))); } catch (_) {}
+    };
+    let peer, msg, started = false;
+    try {
+      // multipart 完成后再次鉴权，防止上传过程中登录状态已失效。
+      const activeUser = authFromHeaders(req.headers);
+      if (!activeUser || activeUser.id !== req.user.id) {
+        discard();
+        return res.status(401).json({ error: '请先登录' });
       }
+      peer = resolvePeer(req.user.id, req.body && req.body.peer);
+      if (peer === null) {
+        discard();
+        return res.status(400).json({ error: '无法与该用户私聊' });
+      }
+      db.exec('BEGIN');
+      started = true;
+      const orig = fixFilename(req.file.originalname) || 'file';
+      const info = db.prepare(
+        'INSERT INTO files (user_id, orig_name, stored_name, size, mime, created_at, encrypted, iv, tag) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)'
+      ).run(
+        req.user.id, vault.encryptText(orig), req.file.storedName, req.file.size,
+        req.file.mimetype || 'application/octet-stream', Date.now(),
+        req.file.iv, req.file.tag
+      );
+      const caption = req.body && req.body.text ? String(req.body.text).trim().slice(0, MAX_TEXT) : null;
+      const replyTo = req.body && req.body.replyTo;
+      // 语音消息：前端把录音秒数带上来，存库后列表就能直接显示时长，不用等加载音频才知道
+      const duration = req.body && req.body.duration ? Number(req.body.duration) : 0;
+      // 语音消息可能因为浏览器差异带上更精确的 MIME（如 audio/webm;codecs=opus），
+      // 若提供了就用它覆盖 multer 推测的类型，保证播放端能正确识别。
+      const upMime = req.body && req.body.mime ? String(req.body.mime).trim().slice(0, 100) : '';
+      if (upMime && /^audio\//i.test(upMime)) {
+        db.prepare('UPDATE files SET mime = ? WHERE id = ?').run(upMime, Number(info.lastInsertRowid));
+      }
+      msg = createMessage(req.user.id, 'file', caption || null, Number(info.lastInsertRowid), replyTo, duration, peer);
+      db.exec('COMMIT');
+      started = false;
+    } catch (_) {
+      if (started) { try { db.exec('ROLLBACK'); } catch (_) {} }
+      discard();
+      return res.status(500).json({ error: '上传失败' });
     }
-    // 语音消息：前端把录音秒数带上来，存库后列表就能直接显示时长，不用等加载音频才知道
-    const duration = req.body && req.body.duration ? Number(req.body.duration) : 0;
-    // 语音消息可能因为浏览器差异带上更精确的 MIME（如 audio/webm;codecs=opus），
-    // 若提供了就用它覆盖 multer 推测的类型，保证播放端能正确识别。
-    const upMime = req.body && req.body.mime ? String(req.body.mime).trim().slice(0, 100) : '';
-    if (upMime && /^audio\//i.test(upMime)) {
-      db.prepare('UPDATE files SET mime = ? WHERE id = ?').run(upMime, Number(info.lastInsertRowid));
-    }
-    const msg = createMessage(req.user.id, 'file', caption || null, Number(info.lastInsertRowid), replyTo, duration, peer);
     if (peer > 0) {
       emitToUser(req.user.id, 'chat:new', msg);
       emitToUser(peer, 'chat:new', msg);
@@ -2726,12 +2770,16 @@ app.patch('/api/admin/users/:id', requireAdmin, (req, res) => {
     }
     sets.push('disabled = ?');
     vals.push(b.disabled ? 1 : 0);
-    if (b.disabled) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   }
   if (!sets.length) return res.status(400).json({ error: '没有需要修改的内容' });
 
   vals.push(id);
   db.prepare('UPDATE users SET ' + sets.join(', ') + ' WHERE id = ?').run(...vals);
+  // 角色改变时重新登录，避免旧连接沿用此前的管理员订阅。
+  if (b.disabled === true || ((b.role === 'admin' || b.role === 'member') && b.role !== target.role)) {
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    disconnectSessions(id);
+  }
   // 审计：记录改了哪些字段（昵称/角色/停用）
   const changed = [];
   if (sets.includes('nickname = ?')) changed.push('昵称');
@@ -2749,6 +2797,7 @@ app.post('/api/admin/users/:id/password', requireAdmin, (req, res) => {
   if (!target) return res.status(404).json({ error: '用户不存在' });
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(bcrypt.hashSync(pwd, BCRYPT_ROUNDS), id);
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id); // 强制该用户重新登录
+  disconnectSessions(id);
   audit(req.user, 'reset_password', target.username, '重置密码，已强制该用户重新登录', req.clientIp);
   res.json({ ok: true });
 });
@@ -2766,6 +2815,7 @@ app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
   }
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  disconnectSessions(id);
   // 历史消息保留，作者显示为“已注销用户”
   audit(req.user, 'delete_user', target.username, '删除账号（历史消息保留）', req.clientIp);
   res.json({ ok: true });
@@ -3495,6 +3545,11 @@ io.use(async (socket, next) => {
 
   const u = authFromHeaders(socket.handshake.headers);
   if (!u) return next(new Error('unauthorized'));
+  const token = parseCookies(socket.handshake.headers.cookie)[COOKIE_NAME];
+  const session = db.prepare('SELECT expires_at FROM sessions WHERE token = ?').get(token);
+  if (!session) return next(new Error('unauthorized'));
+  socket.data.sessionToken = token;
+  socket.data.sessionExpires = session.expires_at;
   socket.data.user = u;
   if (u.role === 'admin') socket.join('admins'); // 管理员进入专属房间，收安全通知
   next();
@@ -3502,6 +3557,26 @@ io.use(async (socket, next) => {
 
 io.on('connection', (socket) => {
   const u = socket.data.user;
+  // 每个事件复核当前会话（包括外部撤销或账户状态变化），不依赖首次握手快照。
+  socket.use((_packet, next) => {
+    try {
+      const fresh = authFromHeaders(socket.handshake.headers);
+      if (fresh && fresh.id === u.id && fresh.role === u.role) return next();
+    } catch (_) { /* 查询失败时拒绝 */ }
+    closeRealtimeSession(socket);
+    next(new Error('unauthorized'));
+  });
+  // 即使客户端不发送事件，连接也不能超过会话有效期。
+  let sessionTimer;
+  const expire = () => {
+    const remaining = socket.data.sessionExpires - Date.now();
+    if (remaining <= 0) return closeRealtimeSession(socket);
+    sessionTimer = setTimeout(expire, Math.min(remaining, 0x7fffffff));
+    sessionTimer.unref();
+  };
+  socket.once('disconnect', () => clearTimeout(sessionTimer));
+  expire();
+  if (!socket.connected) return;
   if (!onlineUsers.has(u.id)) onlineUsers.set(u.id, new Set());
   onlineUsers.get(u.id).add(socket.id);
   if (!onlineByUsername.has(u.username)) onlineByUsername.set(u.username, new Set());
@@ -3520,20 +3595,12 @@ io.on('connection', (socket) => {
       if (typeof ack === 'function') ack({ ok: false, error: '内容为空' });
       return;
     }
-    // 私聊目标：0 = 公共房间；>0 = 与该用户私聊
-    let peer = 0;
-    if (payload && payload.peer) {
-      const p = Number(payload.peer);
-      if (Number.isInteger(p) && p > 0) {
-        const pr = db.prepare('SELECT id, disabled FROM users WHERE id = ?').get(p);
-        if (!pr || pr.disabled || p === u.id) {
-          if (typeof ack === 'function') ack({ ok: false, error: '无法与该用户私聊' });
-          return;
-        }
-        peer = p;
-      }
-    }
     try {
+      const peer = resolvePeer(u.id, payload && payload.peer);
+      if (peer === null) {
+        if (typeof ack === 'function') ack({ ok: false, error: '无法与该用户私聊' });
+        return;
+      }
       const replyTo = payload && payload.replyTo;
       const msg = createMessage(u.id, 'text', text.slice(0, MAX_TEXT), null, replyTo, null, peer);
       // clientToken 是发送方自己生成的随机串，原样带回去，

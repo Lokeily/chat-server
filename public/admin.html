@@ -1633,6 +1633,7 @@
 
     s.on('connect', function(){ setBellLive(true); });
     s.on('disconnect', function(){ setBellLive(false); });
+    s.on('session:invalidated', function(){ location.replace('/'); });
   }
 
   function setBellLive(live){
