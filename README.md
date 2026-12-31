@@ -99,7 +99,7 @@ cat data/INITIAL_ADMIN.txt
 
 ```bash
 # 1. 安装依赖
-npm install --omit=dev
+npm ci --omit=dev
 
 # 2. 指定后台路径启动（不指定则每次启动随机生成）
 ADMIN_PATH=/your-secret-admin node server.js
@@ -115,6 +115,17 @@ pm2 startup   # 按提示执行输出的那行命令，实现开机自启
 ```bash
 cat data/INITIAL_ADMIN.txt
 ```
+
+## 本地检查
+
+修改代码后，可以运行以下命令验证访问控制与服务接口：
+
+```bash
+npm ci
+npm test
+```
+
+测试使用临时 SQLite 数据库和本机端口，覆盖 HTTP、Socket.IO、私聊引用、历史消息及文件访问权限，不读取真实聊天记录，不需要外部服务。
 
 ## 环境变量
 

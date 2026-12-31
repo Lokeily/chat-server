@@ -74,7 +74,7 @@ install_node(){
 # ---------- 2. 安装依赖 ----------
 say "安装 npm 依赖…"
 cd "$APP_DIR"
-npm install --omit=dev --no-fund --no-audit || die "npm install 失败"
+npm ci --omit=dev --no-fund --no-audit || die "npm ci 失败"
 
 # ---------- 3. 生成管理后台路径 ----------
 if [ -z "$ADMIN_PATH" ]; then

@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "install:linux": "sudo bash install.sh"
+    "install:linux": "sudo bash install.sh",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22.5"

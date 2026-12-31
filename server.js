@@ -338,11 +338,17 @@ SELECT m.id, m.user_id, m.kind, m.body, m.file_id, m.created_at, m.revoked, m.re
        f.orig_name AS file_name, f.size AS file_size, f.mime AS file_mime,
        ru.nickname AS reply_nick, ru.username AS reply_user,
        rf.orig_name AS reply_fname,
-       rm.body AS reply_body, rm.revoked AS reply_revoked, rm.kind AS reply_kind
+       rm.id AS reply_id, rm.body AS reply_body, rm.revoked AS reply_revoked, rm.kind AS reply_kind
 FROM messages m
 LEFT JOIN users u ON u.id = m.user_id
 LEFT JOIN files f ON f.id = m.file_id
-LEFT JOIN messages rm ON rm.id = m.reply_to
+-- 读取历史数据时也执行相同的引用范围检查，避免旧版跨会话引用泄露摘要。
+LEFT JOIN messages rm ON rm.id = m.reply_to AND (
+  rm.peer_id = 0 OR (m.peer_id > 0 AND (
+    (rm.user_id = m.user_id AND rm.peer_id = m.peer_id) OR
+    (rm.user_id = m.peer_id AND rm.peer_id = m.user_id)
+  ))
+)
 LEFT JOIN users ru ON ru.id = rm.user_id
 LEFT JOIN files rf ON rf.id = rm.file_id
 `;
@@ -415,13 +421,13 @@ function serializeMessage(r) {
     file
   };
   // 引用回复：带上被引用消息的作者和摘要（只取展示用字段，不回溯更深）
-  if (r.reply_to) {
+  if (r.reply_id) {
     let text = '';
-    if (r.reply_fname) text = '[文件] ' + safeDecrypt(r.reply_fname, '文件');
-    else if (r.reply_revoked) text = '（该消息已撤回）';
+    if (r.reply_revoked) text = '（该消息已撤回）';
+    else if (r.reply_fname) text = '[文件] ' + safeDecrypt(r.reply_fname, '文件');
     else text = (safeDecrypt(r.reply_body, '') || '').slice(0, 80);
     out.reply = {
-      id: r.reply_to,
+      id: r.reply_id,
       nickname: r.reply_nick || '已注销用户',
       username: r.reply_user || '',
       text: text || '[内容无法解密]'
@@ -642,10 +648,12 @@ function createMessage(userId, kind, body, fileId, replyTo, duration, peerId) {
     const c = censorText(String(body));
     finalBody = c.text;
   }
+  // 每种发送入口都在这里统一验证引用范围。
+  const verifiedReplyTo = resolveReplyTo(db, userId, replyTo, peer);
   const info = db.prepare(
     'INSERT INTO messages (user_id, kind, body, file_id, created_at, reply_to, duration, peer_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
   ).run(userId, kind, finalBody ? vault.encryptText(finalBody) : null, fileId || null, now,
-    (replyTo && Number(replyTo) > 0) ? Number(replyTo) : null, dur, peer);
+    verifiedReplyTo || null, dur, peer);
   const row = db.prepare(MSG_SELECT + ' WHERE m.id = ?').get(info.lastInsertRowid);
   const msg = serializeMessage(row);
   // 标记被替换过（可选：前端据此提示「内容含敏感词，已替换」）；文件说明同规则
@@ -2214,8 +2222,7 @@ app.post('/api/messages', requireAuth, (req, res) => {
   }
   const text = String((req.body && req.body.body) || '').trim();
   if (!text) return res.status(400).json({ error: '消息内容不能为空' });
-  // P0 修复：引用目标必须对发送者可见，否则静默降级为普通消息
-  const replyTo = resolveReplyTo(db, req.user.id, req.body && req.body.replyTo);
+  const replyTo = req.body && req.body.replyTo;
   const msg = createMessage(req.user.id, 'text', text.slice(0, MAX_TEXT), null, replyTo);
   io.emit('chat:new', msg);
   // 与 WS chat:send 行为对齐：公共消息触发 @ 提醒（含离线落库）
@@ -2320,8 +2327,7 @@ app.post('/api/upload', requireAuth, (req, res) => {
       req.file.iv, req.file.tag
     );
     const caption = req.body && req.body.text ? String(req.body.text).trim().slice(0, MAX_TEXT) : null;
-    // P0 修复：引用目标必须对发送者可见，否则静默降级
-    const replyTo = resolveReplyTo(db, req.user.id, req.body && req.body.replyTo);
+    const replyTo = req.body && req.body.replyTo;
     // 私聊文件：peer 与文本消息同一套规则
     let peer = 0;
     if (req.body && req.body.peer) {
@@ -3528,8 +3534,7 @@ io.on('connection', (socket) => {
       }
     }
     try {
-      // P0 修复：引用目标必须对发送者可见，否则静默降级为普通消息
-      const replyTo = resolveReplyTo(db, u.id, payload && payload.replyTo);
+      const replyTo = payload && payload.replyTo;
       const msg = createMessage(u.id, 'text', text.slice(0, MAX_TEXT), null, replyTo, null, peer);
       // clientToken 是发送方自己生成的随机串，原样带回去，
       // 好让发送方把「发送中的临时气泡」换成服务端确认后的正式消息。
