@@ -4225,6 +4225,13 @@
       callWireSocket();     // 通话信令监听（幂等，重复进入不会重复注册）
     });
     s.on('disconnect', function(){ setOnline(null, false); });
+    s.on('session:invalidated', function(){
+      if (state.socket !== s) return;
+      try { s.close(); } catch (_) {}
+      state.socket = null;
+      showGuest();
+      toast('登录已失效，请重新登录');
+    });
     s.on('connect_error', function(err){
       setOnline(null, false);
       // 会话失效（登录过期/被顶下线）：别再留一个「断开但已登录」的假状态
